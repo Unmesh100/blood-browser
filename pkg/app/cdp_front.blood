@@ -609,6 +609,12 @@ priv fn assign_page(mut f: Front, t: u64, may_wait: bool) needs { std.sys.Host, 
 /// The target whose process shows `t`.
 priv fn host_of(f: Front, t: u64) -> u64 { f.targets[t].host ?? t }
 
+/// A target that process `at` shows, other than `t`.
+priv fn shown_by(f: Front, at: u64, t: u64 = std.u64.MAX) -> Option<u64> {
+    for i in 0..f.targets.len() { if i != t && f.targets[i].live && host_of(f, i) == at { return .Some(i) } }
+    .None
+}
+
 priv fn to_page(mut f: Front, at: u64, kind: u8, session: u32, body: [u8]) needs { std.sys.Poll, Sys } {
     let t = host_of(f, at)
     if f.targets[t].fd < 0 && !f.targets[t].waiting { return }
@@ -712,8 +718,8 @@ priv fn page_event(mut f: Front, t: u64, ev: std.sys.PollEvent) needs { std.sys.
             f.targets[t].rx.consume(end)
             at = 0
             if f.targets.find_index({ x => x.live && (x.host ?? std.u64.MAX) == t && x.win == session }) is .Some(w) { page_control(mut f, w, body) }
-            else if session != 0 { window_came(mut f, t, session, body) }
-            else if f.targets[t].live { page_control(mut f, t, body) }
+            else if session == 0 && f.targets[t].live { page_control(mut f, t, body) }
+            else { window_came(mut f, t, session, body) }
             continue
         }
         if kind == FRAME_FILE { save_piece(mut f, t, from, end); continue }

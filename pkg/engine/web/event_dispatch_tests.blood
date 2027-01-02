@@ -534,7 +534,7 @@ test "events: a link to a blob too large to save is still followed, so that its 
       a.click()
     }
     """, "local")?
-    let links: view Vec<(str, str, Option<Vec<u8>>)> = rt.host.tools.downloads
-    assert links.len() == 2 && links[0].2 is .Some(bytes) && bytes.len() == 5 && links[1].2.is_none()
+    let links: view Vec<FileLink> = rt.host.tools.downloads
+    assert links.len() == 2 && links[0].bytes is .Some(bytes) && bytes.len() == 5 && links[1].bytes.is_none()
     }
 }

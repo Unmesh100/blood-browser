@@ -489,6 +489,7 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
             if gone {
                 // Another window may keep this process and its connections.
                 drop_requests(mut tabs[k], mut page)
+                pass_downloads(mut tabs, k)
                 damaged = damaged || tabs[k].damaged
                 forget_window(mut tabs,k)
                 let _ = try tabs.remove(k)
@@ -653,6 +654,11 @@ priv fn tab_for(tabs: Vec<Cdp>, f: [u8]) -> u64 {
     // Worker/frame removal can precede the front's detach message.
     if op == "detach" { return tabs.find_index({ c => has_session(c, n) || c.trace.on && c.trace.session == n }) ?? tabs.len() }
     if op is "cookies" | "database" | "storage_change" | "broadcast" { return 0 }
+    // The front process doesn't know which window goes on with a download once its own has closed.
+    if op is "saved" | "cancelDownload" {
+        let guid = j_str(v, "guid")
+        return tabs.find_index({ c => c.downloads.any({ d => d.guid == guid }) }) ?? tabs.len()
+    }
     let win = if op == "attach" { j_num(v, "win", 0.0).to_u32() } else { n }
     tabs.find_index({ c => c.win == win }) ?? tabs.len()
 }

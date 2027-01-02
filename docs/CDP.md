@@ -204,7 +204,8 @@ Rules that keep it whole: a command's function answers `Some(json)`, or `None` w
   the disk. A transfer that ends early leaves no file. Only the front process
   creates files, and never in the place of another: a second `report.pdf`
   becomes `report (1).pdf`, where Chrome overwrites the first. Closing a
-  target cancels its downloads, which Chrome completes. 64 MiB is still the
+  target cancels its downloads, which Chrome completes, unless its process
+  still shows another page, such as a popup's opener. 64 MiB is still the
   limit for files sent with Brotli, Zstandard or deflate, which are decoded as
   a whole, for those a page makes itself (`blob:` and `data:` links) or a
   service worker fetches, for local files (`file:`), and for sound and film in
@@ -295,9 +296,9 @@ node record.mjs --target http://127.0.0.1:9222 --out trace.jsonl   # see what a 
 ```
 
 `node tests/smoke/downloads.mjs PATH [MB]` saves generated files that are larger than a page may hold in memory: by
-navigation, over HTTP/2, from a link, for a frame, with gzip and without a length. It compares their hashes, prints
-the time and memory the first one took, and checks that canceled, broken and denied ones leave nothing. It needs no
-packages, runs on Chrome too, and is part of `tests/smoke/smoke.mjs`.
+navigation, over HTTP/2, from a link, for a frame, with gzip, without a length, and for popups that close meanwhile. It
+compares their hashes, prints the time and memory the first one took, and checks that canceled, broken and denied ones
+leave nothing. It needs no packages, runs on Chrome too, and is part of `tests/smoke/smoke.mjs`.
 
 ## Observe an action and explore a branch
 

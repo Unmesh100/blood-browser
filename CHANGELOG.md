@@ -14,6 +14,10 @@ All notable changes to Blood Browser are documented in this file.
   while another one to the same host is in use.
 - A synchronous request no longer waits until one of six long ones ends that hold every connection to its
   HTTP/1.1 host. As in Chrome it gets one more. A worker's script still waits, but no longer fails after 5 s.
+- A file that a link in a popup downloads is the popup's in DevTools events, not its opener's, so that
+  `popup.waitForEvent('download')` hears of it. What a popup downloads is saved even if it closes meanwhile,
+  as long as its process still shows another page, such as its opener. A file opened with `window.open` was lost
+  then, without an event that said so.
 
 ### Changed
 

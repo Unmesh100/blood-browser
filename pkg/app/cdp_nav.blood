@@ -525,7 +525,8 @@ priv fn page_wishes(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } {
         request_failed(mut c, raw, "net::ERR_ABORTED", true)
         nav_failed(mut c, mut p, "net::ERR_ABORTED")
     }
-    link_downloads(mut c, mut p)
+    // Before it runs, a client may still be about to hold what it asks for.
+    if c.started { link_downloads(mut c, mut p) }
     let i: u64 = 0
     while i < p.host.tools.popups.len() {
         if p.host.tools.popups[i].window != c.window { i += 1; continue }
@@ -659,14 +660,18 @@ priv fn cancel_frame_request(mut c: Cdp, mut p: web.Page, frame: u32) {
     request_failed(mut c, raw, "net::ERR_ABORTED", true)
 }
 
-/// End what only this window waits for.
+/// End what only this window waits for. A download isn't, and goes on even if a client held it: its clients leave too.
 priv fn drop_requests(mut c: Cdp, mut p: web.Page) {
-    for d in c.downloads { stop_download(mut p.host.io, d) }
     if c.nav is .Some(n) {
         let raw = n.req
         abort_control(mut c, mut p, raw)
     }
     for i in 1..c.frames.len() { cancel_frame_request(mut c, mut p, i.to_u32()) }
+    // Only files are let go. A client may hold anything else to block it.
+    let files = c.downloads.map({ d => d.req })
+    c.net.reqs.retain { raw, _ => files.contains(raw) }
+    let clients = c.sess.map({ s => s.ix })
+    for ix in clients { disable_fetch(mut c, mut p, ix) }
 }
 
 priv fn finish_frame_request(mut c: Cdp, mut p: web.Page, id: net.ReqId, response: Option<net.Head>) needs { jsjit.RunGenerated } {

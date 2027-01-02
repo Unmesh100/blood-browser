@@ -17,9 +17,10 @@ import { fileURLToPath } from 'node:url';
 import { createGzip } from 'node:zlib';
 
 const MB = 1e6;
-// Megabyte `i` of every file. No two are alike, so the hash tells when one is lost, doubled or in the wrong place.
-const piece = (i) => createCipheriv('aes-128-ctr', Buffer.alloc(16), Buffer.alloc(16, i)).update(Buffer.alloc(MB));
-const hashOf = (count) => { const hash = createHash('sha256'); for (let i = 0; i < count; i++) hash.update(piece(i)); return hash.digest('hex'); };
+// Megabyte `i` of a file. No two are alike, so the hash tells when one is lost, doubled or in the wrong place or file.
+const key = (name, i) => createHash('sha256').update(`${name} ${i}`).digest().subarray(0, 16);
+const piece = (name, i) => createCipheriv('aes-128-ctr', key(name, i), Buffer.alloc(16)).update(Buffer.alloc(MB));
+const hashOf = (name, count) => { const hash = createHash('sha256'); for (let i = 0; i < count; i++) hash.update(piece(name, i)); return hash.digest('hex'); };
 
 async function until(what, test, seconds = 20) {
   for (const end = performance.now() + seconds * 1000; ; await sleep(5)) {
@@ -32,16 +33,18 @@ async function until(what, test, seconds = 20) {
 // What `promise` brings, unless that takes too long.
 const within = (seconds, what, promise) => Promise.race([promise, sleep(seconds * 1000, null, { ref: false }).then(() => { throw new Error(`waited ${seconds} s for ${what}`); })]);
 
-// `/NAME?mb=80` is a file. With `broken`, the connection ends after 3 MB of it. `sent` has what went out of each.
+// `/NAME?mb=80` is a file, for whoever sends the page's cookie. With `link=NAME`, the page's link names it instead. With
+// `broken`, the connection ends after 3 MB of it. `sent` has what went out of each.
 async function serve(folder) {
   const sent = new Map();
   async function* body(name, count, pause) {
-    for (let i = 0; i < count; i++) { yield piece(i); sent.set(name, i + 1); if (pause) await sleep(pause); }
+    for (let i = 0; i < count; i++) { yield piece(name, i); sent.set(name, i + 1); if (pause) await sleep(pause); }
   }
   const answer = async (request, response) => {
-    const { pathname, searchParams } = new URL(request.url, 'http://localhost'), name = pathname.slice(1);
-    const { mb, pause = 0, broken, gzip, chunked, link } = Object.fromEntries(searchParams);
-    if (!mb) return response.writeHead(200, { 'content-type': 'text/html' }).end('<title>start</title>');
+    const { pathname, searchParams } = new URL(request.url, 'http://localhost');
+    const { mb, pause = 0, broken, gzip, chunked, link } = Object.fromEntries(searchParams), name = link ?? pathname.slice(1);
+    if (!mb) return response.writeHead(200, { 'content-type': 'text/html', 'set-cookie': 'known=1' }).end('<title>start</title>');
+    if (!request.headers.cookie) return response.writeHead(403).end();
     const headers = { 'content-type': 'application/octet-stream' };
     if (!link) headers['content-disposition'] = `attachment; filename="${name}"`;
     if (gzip) headers['content-encoding'] = 'gzip'; else if (!chunked) headers['content-length'] = mb * MB;
@@ -75,7 +78,7 @@ async function connect(browser) {
   socket.onmessage = ({ data }) => {
     const { id, result, error, method, params } = JSON.parse(data);
     if (calls.has(id)) { const [ok, no] = calls.get(id); calls.delete(id); if (error) no(new Error(error.message)); else ok(result); }
-    if (method === 'Browser.downloadWillBegin') { names.set(params.guid, params.suggestedFilename); downloads.set(params.suggestedFilename, { guid: params.guid, states: [] }); }
+    if (method === 'Browser.downloadWillBegin') { names.set(params.guid, params.suggestedFilename); downloads.set(params.suggestedFilename, { guid: params.guid, frame: params.frameId, states: [] }); }
     if (method === 'Browser.downloadProgress') downloads.get(names.get(params.guid))?.states.push(params);
   };
   let last = 0;
@@ -86,9 +89,9 @@ async function connect(browser) {
   const open = async (url) => {
     const { targetId } = await send('Target.createTarget', { url });
     const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
-    const ask = async (expression) => (await send('Runtime.evaluate', { expression, returnByValue: true }, sessionId)).result.value;
+    const ask = async (expression) => (await send('Runtime.evaluate', { expression, returnByValue: true, userGesture: true }, sessionId)).result.value;
     await until('the page', async () => await ask('document.title') === 'start');
-    return { ask, go: (to) => { send('Page.navigate', { url: to }, sessionId).catch(() => {}); } };
+    return { id: targetId, ask, go: (to) => { send('Page.navigate', { url: to }, sessionId).catch(() => {}); } };
   };
   return { send, open, downloads, over, close: () => socket.close() };
 }
@@ -130,7 +133,7 @@ export async function downloads(bin, check, first = 200) {
       const { states } = await ended(name), { state, receivedBytes, totalBytes } = states.at(-1), file = path.join(files, name), hash = createHash('sha256');
       assert.equal(`${state} ${receivedBytes}/${totalBytes}`, `completed ${mb * MB}/${mb * MB}`);
       await pipeline(fs.createReadStream(file), hash);
-      assert.equal(hash.digest('hex'), hashOf(mb), 'not what the server sent');
+      assert.equal(hash.digest('hex'), hashOf(name, mb), 'not what the server sent');
       assert.deepEqual(left(name), [name]);
       fs.rmSync(file);
     };
@@ -138,8 +141,9 @@ export async function downloads(bin, check, first = 200) {
 
     await attempt('first', `${first} MB`, async () => {
       const [page, other] = [await client.open(site.http1), await client.open(site.http1)];
-      await sleep(300);
-      const idle = memory(browser.pid);
+      // Chrome is still starting processes for a while.
+      let idle = 0;
+      for (let now; await sleep(300), now = memory(browser.pid), now > idle + 5;) idle = now;
       let [peak, waited, done] = [idle, 0, false];
       const watch = (async () => { while (!done) { peak = Math.max(peak, memory(browser.pid)); await sleep(10); } })();
       const ask = (async () => { while (!done) { const since = performance.now(); await other.ask('1'); waited = Math.max(waited, performance.now() - since); await sleep(2); } })();
@@ -158,7 +162,7 @@ export async function downloads(bin, check, first = 200) {
 
     const click = (href, download) => (page) => page.ask(`Object.assign(document.createElement('a'), ${JSON.stringify({ href, download })}).click()`);
     const ways = [
-      ['link', 'from a link that names it', click(`${site.http1}/other?mb=80&link=1`, 'link')],
+      ['link', 'from a link that names it', click(`${site.http1}/other?mb=80&link=link`, 'link')],
       ['gzip', 'packed with gzip', click(`${site.http1}/gzip?mb=80&gzip=1`, '')],
       ['chunked', 'without a length', (page) => page.go(`${site.http1}/chunked?mb=80&chunked=1`)],
       ['frame', 'for a frame', (page) => page.ask(`document.body.append(Object.assign(document.createElement('iframe'), { src: '/frame?mb=80' }))`)],
@@ -166,6 +170,23 @@ export async function downloads(bin, check, first = 200) {
     if (site.h2) ways.push(['h2', 'over HTTP/2', (page) => page.go(`${site.h2}/h2?mb=80`)]);
     // All at the same time, each in a tab of its own.
     await Promise.all(ways.map(([name, way, begin]) => attempt(name, `80 MB ${way}`, async () => { await begin(await client.open(site.http1)); await saved(name, 80); })));
+
+    const popup = (name, way, begin) => attempt(name, `80 MB ${way} that closes meanwhile`, async () => {
+      const opener = await client.open(site.http1);
+      const popups = async () => (await client.send('Target.getTargets')).targetInfos.filter(({ openerId }) => openerId === opener.id).map(({ targetId }) => targetId);
+      await opener.ask(`popup = ${begin(`${site.http1}/${name}?mb=80&pause=10`)}; 1`);
+      // Chrome itself may close a window that got nothing but a file.
+      const opened = await popups(), { frame } = await begun(name);
+      assert.deepEqual(opened, [frame], 'the file is not the popup\'s');
+      await opener.ask('popup.close()');
+      await until('the popup to close', async () => !(await popups()).length);
+      assert(site.sent.get(name) < 80, 'the server had sent all of it before');
+      await saved(name, 80);
+    });
+    await Promise.all([
+      popup('opened', 'for a popup', (url) => `open('${url}')`),
+      popup('inside', 'from a link in a popup', (url) => `open(); Object.assign(popup.document.createElement('a'), { href: '${url}', download: '' }).click()`),
+    ]);
 
     const page = await client.open(site.http1);
     const early = (name, query, act = () => {}) => attempt(name, `${name}, and nothing of it is left`, async () => {

@@ -150,22 +150,43 @@ priv fn nav_download(mut c: Cdp, mut io: net.Handle, id: u64, head: net.Head, ur
     if !saves_body(head) { refuse_download(mut c, mut io, d.guid, head.status) }
 }
 
-/// Links with `download` that were followed since the last turn.
+/// Links with `download` that were followed in this window since the last turn. The first window also takes those of windows
+/// that are gone, and one with a tool call takes all: the call waits for what it sets off.
 priv fn link_downloads(mut c: Cdp, mut p: web.Page) {
-    let links = std.mem.take(mut p.host.tools.downloads)
-    for l in links {
-        let d = Download { tool_seq: c.tools.seq, offered: !tool_acts(c.tools.name), req: 0, guid: c.fresh_id(), name: l.1.clone(), url: l.0.clone() }
+    let i: u64 = 0
+    while i < p.host.tools.downloads.len() {
+        let from = p.host.tools.downloads[i].window
+        let ours = from == c.window || c.tools.seq != 0 || c.lead && p.host.window_doc(from) == web.NO_SLOT
+        if !ours { i += 1; continue }
+        let l = p.host.tools.downloads.remove(i) catch { NotFound {} => break }
+        let d = Download { tool_seq: c.tools.seq, offered: !tool_acts(c.tools.name), req: 0, guid: c.fresh_id(), name: l.name.clone(), url: l.url.clone() }
         // The bytes of a `blob:` come with its link, unless they are too many: then nobody can send them.
-        if l.2.is_some() || l.0.starts_with("blob:") {
-            let bytes: [u8] = if l.2 is .Some(b) { b } else { [] }
-            c.begin_download(d, safe_name(l.1), 0, bytes.len())
+        if l.bytes.is_some() || l.url.starts_with("blob:") {
+            let bytes: [u8] = if l.bytes is .Some(b) { b } else { [] }
+            c.begin_download(d, safe_name(l.name), 0, bytes.len())
             c.send_file(d.guid, bytes)
-            c.end_download(d.guid, l.2.is_none())
+            c.end_download(d.guid, l.bytes.is_none())
             continue
         }
-        d.req = p.host.io.start(net.Request { url: l.0.clone(), dest: .Other, stream: true, saves: true, referrer: p.host.doc.url.clone() }).raw
+        // A popup without an address would get no cookies in its own name. As in Chrome, no `Referer` tells whose it uses.
+        let asker = p.host.asking_url()
+        let source = if asker == p.host.doc.url { "about:client" } else { "" }
+        d.req = p.host.io.start(net.Request { url: l.url.clone(), dest: .Other, stream: true, saves: true, referrer: move asker, referer_source: source }).raw
         c.downloads.push(d)
     }
+}
+
+/// Window `k` is going. Another one of its process goes on with its downloads: in Chrome they outlive their window.
+priv fn pass_downloads(mut tabs: Vec<Cdp>, k: u64) {
+    let heir: u64 = if k == 0 { 1 } else { 0 }
+    if heir >= tabs.len() { return }
+    let all = std.mem.take(mut tabs[k].downloads)
+    // The tool call that waited for one has ended with the window.
+    for d in mut all { d.tool_seq = 0 }
+    tabs[heir].downloads.append_move(move all)
+    // The network says later that what was canceled has ended.
+    let ended = std.mem.take(mut tabs[k].net.unwanted)
+    for raw in ended.items_view() { let _ = tabs[heir].net.unwanted.insert(raw) }
 }
 
 priv fn download_head(mut c: Cdp, mut io: net.Handle, id: u64, head: net.Head) {
@@ -193,8 +214,6 @@ priv fn cancel_download(mut c: Cdp, mut io: net.Handle, guid: str) {
     io.cancel(net.ReqId { raw: d.req })
 }
 
-priv fn stop_download(mut io: net.Handle, d: Download) { io.cancel(net.ReqId { raw: d.req }) }
-
 /// So much more of a file is on disk: the server may send as much again.
 priv fn download_saved(c: Cdp, io: net.Handle, guid: str, bytes: u64) {
     let i = c.downloads.find_index({ d => d.guid == guid }) ?? return
@@ -221,7 +240,7 @@ priv fn download_data(mut c: Cdp, id: u64, bytes: [u8], last: bool, failed: bool
 /// A file that a page downloads, from its first answer to its last byte.
 priv struct Saving {
     guid: str
-    /// The target that downloads it. They end together.
+    /// The target that downloads it, or another one of its process if that has closed (`pass_savings`).
     t: u64
     /// The tool call that fails if it comes to nothing, 0 if none does.
     tool: u64 = 0
@@ -309,12 +328,12 @@ priv fn front_download(mut f: Front, ctx: u64, t: u64, v: std.json.Value) needs 
     defer excuse_pages(mut f, began)
     let guid = j_str(v, "guid")
     if j_str(v, "op") == "downloaded" {
-        let i = f.saving.find_index({ s => s.t == t && s.guid == guid }) ?? return
+        let i = f.saving.find_index({ s => s.guid == guid && host_of(f, s.t) == host_of(f, t) }) ?? return
         if j_bool(v, "failed", false) { lose_saving(mut f, i) } else { finish_saving(mut f, i) }
         return
     }
     if !is_file_id(guid) || f.saving.any({ s => s.guid == guid }) { return }
-    driver_download_start(mut f,ctx,v)
+    driver_download_start(mut f,ctx,t.to_u32(),v)
     tell_downloads(mut f, ctx, "Browser.downloadWillBegin", "{\"frameId\":${q(j_str(v, "frameId"))},\"guid\":\"$guid\",\"url\":${q(j_str(v, "url"))},\"suggestedFilename\":${q(j_str(v, "name"))}}")
     let s = Saving { guid: guid.clone(), t, tool: j_num(v, "tool", 0.0).to_u64(), total: j_num(v, "total", 0.0).to_u64() }
     let open = false
@@ -498,6 +517,13 @@ priv fn end_saving(mut f: Front, i: u64, place: str) needs { std.sys.Clock, std.
     let ctx = find_context(f, f.targets[s.t].ctx) ?? return
     driver_download_end(mut f,ctx,s.guid,place)
     tell_downloads(mut f, ctx, "Browser.downloadProgress", download_state(s, if place == "" { "canceled" } else { "completed" }, place))
+}
+
+/// Target `t` closes. Its downloads go on while its process shows another one.
+priv fn pass_savings(mut f: Front, t: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, Sys } {
+    let .Some(heir) = shown_by(f, host_of(f, t), t) else { drop_savings(mut f, t); return }
+    for s in mut f.saving { if s.t == t { s.t = heir; s.tool = 0 } }
+    for d in mut f.drivers { for x in mut d.transfers { if x.t == t { x.t = heir } } }
 }
 
 /// Target `t` is going, and its downloads with it. Who closes it gives them up. Nobody wants a crash.

@@ -134,7 +134,7 @@ test "late download errors do not fail a different tool call" {
     defer p.close()
     let _ = p.set_content("", "https://example.test/")
     c.tools.seq = 1
-    p.host.tools.downloads.push(("https://example.test/file", "file", .None))
+    p.host.tools.downloads.push(web.FileLink { url: "https://example.test/file", name: "file" })
     link_downloads(mut c, mut p)
     assert c.downloads.len() == 1 && c.downloads[0].tool_seq == 1
     let id = c.downloads[0].req
@@ -321,10 +321,10 @@ test "a link's bytes are asked for as a file, and those of a blob go out at once
     let p = web.Page.open(heard_network(commands), web.PageOptions { scripts: true, visuals: false })
     defer p.close()
     let _ = p.set_content("", "https://example.test/")
-    p.host.tools.downloads.push(("blob:https://example.test/1", "a.bin", .Some(b"12345".to_vec())))
+    p.host.tools.downloads.push(web.FileLink { url: "blob:https://example.test/1", name: "a.bin", bytes: .Some(b"12345".to_vec()) })
     // One that was too large to take along.
-    p.host.tools.downloads.push(("blob:https://example.test/2", "b.bin", .None))
-    p.host.tools.downloads.push(("https://example.test/a.bin", "", .None))
+    p.host.tools.downloads.push(web.FileLink { url: "blob:https://example.test/2", name: "b.bin" })
+    p.host.tools.downloads.push(web.FileLink { url: "https://example.test/a.bin" })
     link_downloads(mut c, mut p)
     assert page_words(mut c) == "download:5 file:0:5 complete download:0 failed"
     assert c.downloads.len() == 1
@@ -406,7 +406,7 @@ test "evaluate answers once the file that it asked for has begun" {
         defer p.close()
         let _ = p.set_content("", "https://example.test/")
         tool_enter(mut c, mut p, std.json.Value.parse("{\"seq\":1,\"name\":\"evaluate\",\"args\":{\"expression\":\"40+2\"}}")?)
-        p.host.tools.downloads.push(("https://example.test/a.bin", "", .None))
+        p.host.tools.downloads.push(web.FileLink { url: "https://example.test/a.bin" })
         tool_turn(mut c, mut p)
         tool_turn(mut c, mut p)
         assert tool_reply(mut c).is_none() && c.downloads.len() == 1
@@ -418,33 +418,96 @@ test "evaluate answers once the file that it asked for has begun" {
     }
 }
 
-/// The requests that the network was told to end, as in `5 6`.
+/// The requests that the network was told to end, as in `5 6`, and to send, as in `+7`.
 priv fn canceled(commands: std.sync.Channel<net.Cmd>) -> str {
     let out: Vec<str> = []
-    while move commands.try_recv() is .Ok(cmd) { if cmd is .Cancel(id) { out.push("${id.raw}") } }
+    while move commands.try_recv() is .Ok(cmd) { if cmd is .Cancel(id) { out.push("${id.raw}") } else if cmd is .Start { id, .. } { out.push("+${id.raw}") } }
     std.text.join(out, " ")
 }
 
 test "a file that a popup's link asks for is the popup's" {
     provide { jsjit.RunGenerated.Off } {
-    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    let commands = std.sync.Channel.unbounded<net.Cmd>()
+    defer commands.release()
+    let p = web.Page.open(heard_network(commands), web.PageOptions { scripts: true, visuals: false })
     defer p.close()
+    p.host.tools.on = true
     let _ = p.set_content("", "https://example.test/")
+    let _ = p.evaluate("""
+    var w = open(''), a = w.document.createElement('a');
+    a.href = 'https://example.test/a.bin'; a.download = '';
+    a.click()
+    """)?
     let popup = download_target()
-    popup.window = 1
+    popup.window = p.host.tops[1].context
     popup.lead = false
-    popup.downloads.push(Download { req: 5, guid: "one" })
+    let opener = download_target()
+    opener.started = true
+    page_wishes(mut opener, mut p)
+    // Nobody has let it run yet.
+    page_wishes(mut popup, mut p)
+    assert opener.downloads.is_empty() && popup.downloads.is_empty()
+    popup.started = true
+    p.host.enter(p.host.window_doc(popup.window))
+    page_wishes(mut popup, mut p)
+    p.host.enter(p.top)
+    assert popup.downloads.len() == 1 && p.host.tools.downloads.is_empty()
+    // It has no address, so it uses its creator's. Otherwise the server would get no cookies.
+    let named = false
+    while move commands.try_recv() is .Ok(cmd) { if cmd is .Start { req, .. } { named = req.referrer == "https://example.test/" && req.referer_source == "" } }
+    assert named
+    // A tool call waits for what it sets off, in whichever window that is.
+    let _ = p.evaluate("a.click()")?
+    opener.tools.seq = 4
+    link_downloads(mut opener, mut p)
+    assert opener.downloads.len() == 1 && opener.downloads[0].tool_seq == 4 && popup.downloads.len() == 1
+    opener.tools.seq = 0
+    // It closes at once, so nobody is left who could ask for it there.
+    let _ = p.evaluate("a.click(); w.close()")?
+    link_downloads(mut opener, mut p)
+    assert opener.downloads.len() == 2 && popup.downloads.len() == 1
+    popup.downloads = [Download { req: 5, guid: "one" }]
     // A frame in it asks for what may be one.
     popup.frames.push(FrameRec { doc: 0, id: "child", parent: 0, loader: "old", url: "about:blank" })
     popup.frames[1].pending_request = 7
-    let tabs: Vec<Cdp> = [download_target(), move popup]
+    let tabs: Vec<Cdp> = [move opener, move popup]
     other_requests(mut tabs)
     for raw in [5u64, 7u64] { assert owns_request(tabs[1], p, raw) && !owns_request(tabs[0], p, raw) }
     assert owns_request(tabs[0], p, 6) && !owns_request(tabs[1], p, 6)
     }
 }
 
-test "a window that closes ends what only it waits for" {
+test "another window goes on with the downloads of one that closes" {
+    let io = net.Handle.offline()?
+    defer io.close()
+    for k in [1u64, 0u64] {
+        let popup = download_target()
+        popup.win = 3
+        let tabs: Vec<Cdp> = [download_target(), move popup]
+        nav_download(mut tabs[k], mut io, 5, file_head([]), "https://example.test/a.bin", 1)
+        assert page_words(mut tabs[k]) == "download:0"
+        let guid = tabs[k].downloads[0].guid.clone()
+        // One that was canceled just before.
+        nav_download(mut tabs[k], mut io, 6, file_head([]), "https://example.test/b.bin")
+        let other = tabs[k].downloads[1].guid.clone()
+        cancel_download(mut tabs[k], mut io, other)
+        let _ = page_words(mut tabs[k])
+        // The front process may take it for that of the window which has closed.
+        let said = std.bytes.Bytes.new()
+        push_frame(mut said, FRAME_CTL, tabs[k].win, "{\"op\":\"saved\",\"guid\":\"$guid\",\"bytes\":5}")
+        pass_downloads(mut tabs, k)
+        let _ = try tabs.remove(k)
+        assert tab_for(tabs, said.view_range(4, said.len())) == 0
+        assert tabs[0].downloads.len() == 1 && tabs[0].downloads[0].tool_seq == 0
+        assert download_data(mut tabs[0], 5, b"end", true, false)
+        assert page_words(mut tabs[0]) == "file:${tabs[0].win}:3 complete"
+        assert tab_for(tabs, said.view_range(4, said.len())) == tabs.len()
+        request_failed(mut tabs[0], 6, "net::ERR_ABORTED", true)
+        assert !tabs[0].damaged
+    }
+}
+
+test "a window that closes ends what only it waits for, and its clients hold no file back" {
     provide { jsjit.RunGenerated.Off } {
     let commands = std.sync.Channel.unbounded<net.Cmd>()
     defer commands.release()
@@ -452,13 +515,21 @@ test "a window that closes ends what only it waits for" {
     let p = web.Page.open(heard_network(commands), web.PageOptions { scripts: true, visuals: false })
     defer p.close()
     let _ = p.set_content("", "https://example.test/")
+    c.sess.push(PageSess { ix: 4, sid: "client", fetch: web.FetchPolicy { enabled: true } })
+    // The client holds a file and what a script has asked for.
+    for (raw, dest) in [(8u64, net.Dest.Other), (9, .Fetch)] {
+        let request = net.Request { url: "https://example.test/a.bin", dest }
+        p.host.io.tap.held.push((net.ReqId { raw }, request.clone()))
+        c.net.reqs.insert(raw, ReqRec { id: "$raw", frame: 0, loader: "first", url: request.url.clone(), kind: "Other", req: request
+            body: std.bytes.Bytes.new(), owner: 4, paused: "job $raw", fetch: [FetchMatch { session: 4, auth: false }] })
+    }
+    c.downloads = [Download { req: 5, guid: "one" }, Download { req: 8, guid: "two" }]
     let _ = canceled(commands)
-    c.downloads.push(Download { req: 5, guid: "one" })
     c.nav = .Some(Nav { req: 6, url: "https://example.test/a.bin", frame: 0, referrer: "", loader: "second", session: 0, cmd: 0, start_ns: 0 })
     c.frames.push(FrameRec { doc: 0, id: "child", parent: 0, loader: "old", url: "about:blank" })
     c.frames[1].pending_request = 7
     drop_requests(mut c, mut p)
-    assert canceled(commands) == "5 6 7"
+    assert canceled(commands) == "6 7 +8" && c.downloads.len() == 2
     }
 }
 
@@ -658,8 +729,8 @@ priv fn close_front(mut f: Front) needs { std.sys.Poll, std.sys.Fs, Sys } {
     std.sys.Poll.close(mut f.poller) ?? ()
 }
 
-priv fn begin_text(guid: str, name: str, total: u64, tool: u64 = 0, offered: bool = false) -> str {
-    "{\"op\":\"download\",\"guid\":\"$guid\",\"url\":\"https://a.test/\",\"name\":${q(name)},\"frameId\":\"t0\",\"total\":$total,\"tool\":$tool,\"offered\":$offered}"
+priv fn begin_text(guid: str, name: str, total: u64, tool: u64 = 0, offered: bool = false, frame: str = "t0") -> str {
+    "{\"op\":\"download\",\"guid\":\"$guid\",\"url\":\"https://a.test/\",\"name\":${q(name)},\"frameId\":\"$frame\",\"total\":$total,\"tool\":$tool,\"offered\":$offered}"
 }
 
 priv fn end_text(guid: str, failed: bool) -> str { "{\"op\":\"downloaded\",\"guid\":\"$guid\",\"failed\":$failed}" }
@@ -679,7 +750,7 @@ priv fn file_ends(mut f: Front, t: u64, guid: str, failed: bool = false) needs {
     front_download(mut f, 0, t, std.json.Value.parse(end_text(guid, failed)) ?? .Null)
 }
 
-/// What the client heard since last time, as in `begin a.bin, inProgress 0/5`.
+/// What the client heard since last time, as in `begin a.bin, inProgress 0/5`. One that speaks BiDi hears `begin in t0`.
 priv fn heard(mut f: Front) -> str {
     let out: Vec<str> = []
     let sent = std.text.from_utf8_slice(f.peers[0].tx.view_of()) ?? ""
@@ -693,6 +764,8 @@ priv fn heard(mut f: Front) -> str {
                 let leaf = if path == "" { "" } else { " ${path[(path.rfind("/") ?? 0) + 1..]}" }
                 out.push("${j_str(p, "state")} ${j_num(p, "receivedBytes", -1.0).to_u64()}/${j_num(p, "totalBytes", -1.0).to_u64()}$leaf")
             }
+            "browsingContext.downloadWillBegin" => out.push("begin in ${j_str(p, "context")}")
+            "browsingContext.downloadEnd" => out.push("${j_str(p, "status")} in ${j_str(p, "context")}")
             _ => {}
         }
     }
@@ -950,6 +1023,71 @@ test "a script's browser stays until its downloads have ended" {
     }
 }
 
+test "a page that closes leaves its downloads to another one of its process" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+        let third = "00000000000000000000000000000003"
+        let readable = std.sys.PollEvent { token: std.sys.Token { raw: 0 }, readable: true, writable: false, hangup: false, error: false }
+        // First the opener closes, then a popup.
+        for (t, win) in [(0u32, 0u32), (1u32, 3u32)] {
+            let tmp = std.r#test.TempDir.with_prefix("download")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path()
+            let f = saving_front(dir)?
+            defer close_front(mut f)
+            for popup in [3u32, 4u32] {
+                f.targets.push(Target { id: "t$popup", tab: "tab$popup", ctx: "ctx", host: .Some(0), win: popup, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() })
+            }
+            // A call of `agent` asked for the first one.
+            f.local_call = 7
+            push_frame(mut f.targets[0].rx, FRAME_CTL, win, begin_text(FIRST, "first", 0, 7))
+            push_frame(mut f.targets[0].rx, FRAME_CTL, win, begin_text(SECOND, "second", 0))
+            push_file(mut f.targets[0].rx, win, SECOND, b"2")
+            page_event(mut f, 0, readable)
+            close_target(mut f, t)
+            // Its process hears of that later, and may choose another page than we did.
+            push_file(mut f.targets[0].rx, win, SECOND, b"nd")
+            push_frame(mut f.targets[0].rx, FRAME_CTL, win, end_text(SECOND, false))
+            push_frame(mut f.targets[0].rx, FRAME_CTL, win, begin_text(third, "third", 0))
+            push_file(mut f.targets[0].rx, 4, third, b"3rd")
+            push_frame(mut f.targets[0].rx, FRAME_CTL, 4, end_text(third, false))
+            push_frame(mut f.targets[0].rx, FRAME_CTL, 4, end_text(FIRST, true))
+            page_event(mut f, 0, readable)
+            assert files_in(dir) == "second, third" && f.saving.is_empty() && f.targets.len() == 3
+            assert std.sys.Fs.read_text("$dir/second")? == "2nd" && std.sys.Fs.read_text("$dir/third")? == "3rd"
+            // The call ended with its page, so it can't tell of its file.
+            assert f.lost_files == 1
+        }
+    }
+}
+
+test "a BiDi client hears how a popup's download ends, though the popup has closed" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+        let readable = std.sys.PollEvent { token: std.sys.Token { raw: 0 }, readable: true, writable: false, hangup: false, error: false }
+        // It closes while the file comes, or before its process has said that there is one.
+        for begun in [true, false] {
+            let tmp = std.r#test.TempDir.with_prefix("download")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path()
+            let f = saving_front(dir)?
+            defer close_front(mut f)
+            f.targets.push(Target { id: "t1", tab: "tab1", ctx: "ctx", host: .Some(0), win: 3, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() })
+            f.contexts[0].watchers = []
+            f.drivers.push(Driver { id: "driver", contexts: ["ctx"], config: CdpPageConfig {} })
+            f.peers[0].bidi = true
+            f.peers[0].driver = "driver"
+            f.peers[0].subscriptions.push(Subscription { id: "all", events: ["browsingContext.downloadWillBegin", "browsingContext.downloadEnd"], contexts: [], users: [] })
+            if !begun { close_target(mut f, 1) }
+            push_frame(mut f.targets[0].rx, FRAME_CTL, 3, begin_text(FIRST, "first", 0, 0, false, "t1"))
+            page_event(mut f, 0, readable)
+            assert heard(mut f) == "begin in t1"
+            if begun { close_target(mut f, 1) }
+            push_frame(mut f.targets[0].rx, FRAME_CTL, 0, end_text(FIRST, false))
+            page_event(mut f, 0, readable)
+            assert heard(mut f) == "complete in t1" && files_in(dir) == "first"
+        }
+    }
+}
+
 test "the pages of one process, its end and that of a target take the right downloads along" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
         let tmp = std.r#test.TempDir.with_prefix("download")?
@@ -974,13 +1112,16 @@ test "the pages of one process, its end and that of a target take the right down
         for t in 0u64..2u64 { page_event(mut f, t, readable) }
         assert told(mut f, 0) == "saved 5, saved 7 in 3" && told(mut f, 1) == "saved 5"
         assert std.sys.Fs.read_text("$dir/popup.crdownload")? == "second!" && std.sys.Fs.read_text("$dir/opener.crdownload")? == "first"
-        // Who closes a page gives its files up. Nobody wanted the crash.
+        // The popup's process goes on with its file. Nobody wanted the crash.
         close_target(mut f, 2)
-        assert files_in(dir) == "opener.crdownload, other.crdownload" && f.lost_files == 0
+        assert files_in(dir) == "opener.crdownload, other.crdownload, popup.crdownload" && f.lost_files == 0
         page_crashed(mut f, 1)
-        assert files_in(dir) == "opener.crdownload" && f.lost_files == 1
+        assert files_in(dir) == "opener.crdownload, popup.crdownload" && f.lost_files == 1
         push_frame(mut f.targets[0].rx, FRAME_CTL, 0, end_text(FIRST, false))
         page_event(mut f, 0, readable)
-        assert files_in(dir) == "opener" && heard(mut f).ends_with("canceled 0/0, canceled 0/0, inProgress 5/5, completed 5/5 opener")
+        assert files_in(dir) == "opener, popup.crdownload" && heard(mut f).ends_with("canceled 0/0, inProgress 5/5, completed 5/5 opener")
+        // Who closes the last page of a process gives its files up.
+        close_target(mut f, 0)
+        assert files_in(dir) == "opener" && heard(mut f) == "canceled 0/0" && f.lost_files == 1
     }
 }
