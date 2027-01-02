@@ -98,6 +98,8 @@ All notable changes to Blood Browser are documented in this file.
   `gap-x-3` became a cross. Such labels are written out, and text for screen readers tells
   what an unknown icon means.
 - Clicks go through the parts of an element that `clip-path` cuts away.
+- A page that starts a download, or whose link to one is clicked, stays open and
+  can be read, instead of failing the job with "a download, not a page".
 
 The repository's earlier history does not provide a maintained changelog. See
 [GitHub releases](https://github.com/context-dot-dev/blood-browser/releases)

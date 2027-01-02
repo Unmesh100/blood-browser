@@ -351,6 +351,10 @@ pub linear struct Runtime {
     pub random: u64
     /// Set from supplied TZif bytes before running scripts. UTC unless configured.
     pub date_zone: js.date.Zone = js.date.Zone.utc()
+    /// Zones an `Intl.DateTimeFormat` was made for while the page read them from the configured
+    /// zoneinfo tree, by resolved name, with the rules in force then: the formatter keeps its
+    /// answers when the page's zone changes later. Empty unless `zoneinfo_dir` is set.
+    pub intl_zones: Vec<js.date.Zone> = []
     /// First word of the table that compiled code looks properties up in (lookup.blood), or 0.
     pub lookup: u32 = 0
 }
