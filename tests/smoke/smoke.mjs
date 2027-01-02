@@ -11,6 +11,7 @@ import { pathToFileURL } from 'node:url';
 import { execFileSync, spawn } from 'node:child_process';
 import { decode } from '../lab/png.mjs';
 import { depth } from './depth.mjs';
+import { downloads } from './downloads.mjs';
 import { workerCleanup } from './worker-cleanup.mjs';
 import { registers } from './registers.mjs';
 
@@ -361,6 +362,7 @@ if (process.platform === 'win32') {
 }
 await workerCleanup(bin, check);
 await depth(bin, check);
+await downloads(bin, check);
 if (process.argv.includes('--js')) await registers(bin, check);
 server.close(); fs.rmSync(dir, { recursive: true });
 console.log(`${pass} passed, ${fail} failed`);

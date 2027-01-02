@@ -224,9 +224,7 @@ priv fn nav_head(mut c: Cdp, mut p: web.Page, head: net.Head) needs { jsjit.RunG
         nav_failed(mut c, mut p, "net::ERR_TOO_MANY_REDIRECTS")
         return
     }
-    let attached = std.text.trim_view(web.header(head, "content-disposition"))
-    let download = std.text.eq_ignore_ascii_case(attached[..attached.find(";") ?? attached.len()].trim(), "attachment")
-    if head.status == 204 || head.status == 205 || download || net.download_type(head.headers) {
+    if head.status == 204 || head.status == 205 || net.is_attachment(head.headers) || net.download_type(head.headers) {
         // Chrome shows its error page for a file that comes with an HTTP error, and downloads nothing.
         if head.status < 200 || head.status > 299 {
             request_failed(mut c, nav.req, "net::ERR_INVALID_RESPONSE", false)
@@ -242,7 +240,7 @@ priv fn nav_head(mut c: Cdp, mut p: web.Page, head: net.Head) needs { jsjit.RunG
             p.host.io.send(.Cancel(net.ReqId { raw: nav.req }))
             if c.driver.session != 0 { c.driver.failed = "net::ERR_ABORTED" }
         } else {
-            nav_download(mut c, mut p, nav.req, head, nav.url, nav.tool_seq)
+            nav_download(mut c, mut p.host.io, nav.req, head, nav.url, nav.tool_seq, 0, nav.from_page)
             c.nav_file = true
         }
         nav_failed(mut c, mut p, "net::ERR_ABORTED")
@@ -650,6 +648,16 @@ priv fn cancel_frame_request(mut c: Cdp, mut p: web.Page, frame: u32) {
     request_failed(mut c, raw, "net::ERR_ABORTED", true)
 }
 
+/// End what only this window waits for.
+priv fn drop_requests(mut c: Cdp, mut p: web.Page) {
+    for d in c.downloads { stop_download(mut p.host.io, d) }
+    if c.nav is .Some(n) {
+        let raw = n.req
+        abort_control(mut c, mut p, raw)
+    }
+    for i in 1..c.frames.len() { cancel_frame_request(mut c, mut p, i.to_u32()) }
+}
+
 priv fn finish_frame_request(mut c: Cdp, mut p: web.Page, id: net.ReqId, response: Option<net.Head>) needs { jsjit.RunGenerated } {
     let ix = c.frames.find_index({ f => f.live && f.pending_request == id.raw }) ?? return
     let frame = ix.to_u32()
@@ -658,13 +666,12 @@ priv fn finish_frame_request(mut c: Cdp, mut p: web.Page, id: net.ReqId, respons
     let loader = std.mem.take(mut c.frames[frame].pending_loader)
     let start_ns = c.frames[frame].pending_start
     if response is .Some(head) && head.status != 204 && head.status != 205 {
-        let field = web.header(head, "content-disposition")
-        if std.text.eq_ignore_ascii_case(field[..field.find(";") ?? field.len()].trim(), "attachment") || net.download_type(head.headers) {
+        if net.is_attachment(head.headers) || net.download_type(head.headers) {
             if head.status < 200 || head.status > 299 {
                 if seq != 0 && seq == c.tools.seq { c.tools.refused = head.status }
                 request_failed(mut c, id.raw, "net::ERR_INVALID_RESPONSE", false)
                 p.host.io.send(.Cancel(id))
-            } else { nav_download(mut c, mut p, id.raw, head, head.url, seq, frame) }
+            } else { nav_download(mut c, mut p.host.io, id.raw, head, head.url, seq, frame) }
         } else {
             let from = committed_referrer(c, id.raw, head)
             c.drop_worlds(mut p, frame)

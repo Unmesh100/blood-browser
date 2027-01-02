@@ -10,6 +10,8 @@ All notable changes to Blood Browser are documented in this file.
   constructor frame and points to the `return` statement or, if execution
   falls through, the closing brace, even across `finally`.
 - A popup keeps its `Window` for its first same-origin page, so properties, listeners and timers the opener set right after `window.open` are no longer lost.
+- Requests no longer hang, with a CPU core busy, when a new connection to a host fails at once, as offline,
+  while another one to the same host is in use.
 
 ### Changed
 
@@ -56,6 +58,11 @@ All notable changes to Blood Browser are documented in this file.
 
 ### Added
 
+- Downloads go to disk while they arrive, so files over 64 MiB can be saved, and a download no longer
+  takes more than ten times its size in memory. As in Chrome the file is `NAME.crdownload` until it's
+  complete, `Browser.downloadProgress` tells how far it is, and a slow disk slows the server down.
+  `blood-browser run` and `agent` wait for downloads that have begun before they end, and a tool call
+  whose file can't be saved fails.
 - `blood-browser run` takes `--storage-state-in FILE` and `--storage-state-out FILE`: cookies and
   local storage in Playwright's `storageState` form, so that one script can sign in for the next.
 - `--disable-frame-rate-limit` for the DevTools server: pages run up to 1000 frames a

@@ -146,6 +146,10 @@ priv fn on_head(mut h: Host, id: u64, move head: net.Head) {
         // A client saves it, also when the frame or its page goes meanwhile.
         h.io.tap.mark_file(id, h.at)
         let _ = finish_load(mut h, id)
+    } else if h.view.retired && net.saved_answer(.Frame, head.status, head.headers) {
+        // A script took the frame out. The server would wait for someone to save the file.
+        h.io.cancel(net.ReqId { raw: id })
+        let _ = finish_load(mut h, id)
     }
     csp_document(mut h, head)
     key_cluster(mut h, head)
@@ -157,7 +161,7 @@ priv fn on_head(mut h: Host, id: u64, move head: net.Head) {
     let doc = h.at
     let url = h.doc.url.clone()
     journal_address(mut h, doc, url)
-    let attached = is_attachment(head)
+    let attached = net.is_attachment(head.headers)
     if head.navigation_referrer is .Some(value) { h.view.referrer = value.clone() }
     // Local documents keep their creator's policy. A new HTTP response
     // replaces it (even with the default) before declaring a refresh.

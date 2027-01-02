@@ -174,7 +174,7 @@ All in `pkg/app` unless a path is given.
 | `pkg/net/tap.blood` | The view of a page's traffic |
 | `pkg/engine/web/inspect.blood`, `user_input.blood` | Hooks in the engine |
 
-Rules that keep it whole: a command's function answers `Some(json)`, or `None` when the answer comes later through `Cdp.answer`. Events go out with `Cdp.emit`. Code that runs in a page's heap sits between `Page.open_heap` and `Page.close_heap`. A page process never writes files or opens sockets: it asks the front process with `Cdp.tell_front`.
+Rules that keep it whole: a command's function answers `Some(json)`, or `None` when the answer comes later through `Cdp.answer`. Events go out with `Cdp.emit`. Code that runs in a page's heap sits between `Page.open_heap` and `Page.close_heap`. A page process never writes files or opens sockets: it asks the front process with `Cdp.tell_front`, and hands it the bytes of a download with `Cdp.send_file`.
 
 ## What differs from Chrome
 
@@ -197,8 +197,17 @@ Rules that keep it whole: a command's function answers `Some(json)`, or `None` w
   not enable interception or put a time limit on normal `Fetch` pauses.
 - Navigating with `Page.navigate` to a download gives `net::ERR_ABORTED` and
   `isDownload:true`. Use `Browser.setDownloadBehavior` to accept, choose a
-  directory and enable progress events. Only the front process creates
-  files, exclusively, on completion; a canceled transfer leaves no new file.
+  directory and enable progress events. As in Chrome a file is written while
+  it arrives, to `NAME.crdownload`, and gets its name when it's complete, so
+  its size isn't limited by memory: the server is held back to the speed of
+  the disk. A transfer that ends early leaves no file. Only the front process
+  creates files, and never in the place of another: a second `report.pdf`
+  becomes `report (1).pdf`, where Chrome overwrites the first. Closing a
+  target cancels its downloads, which Chrome completes. 64 MiB is still the
+  limit for files sent with Brotli, Zstandard or deflate, which are decoded as
+  a whole, for those a page makes itself (`blob:` and `data:` links) or a
+  service worker fetches, for local files (`file:`), and for sound and film in
+  a frame.
 - **Popups** with an opener are targets of their own in their opener's process, up to 20 to a process; others get a process each ([why](ARCHITECTURE.md#pages-popups-and-processes)). A popup can block on a synchronous dialog while its opener is still executing. The page then announces the target immediately, answers its initial frame-tree query and queues session settings. An auto-attached client that enables Page before releasing the target can answer the dialog. Heap commands wait until the dialog closes.
 - **Workers** are targets: dedicated ones attach under the page's session or the worker's that made them, shared ones under the browser's. They accept `Runtime`, `Network`, `Fetch` and `Log`.
 - `HeapProfiler.collectGarbage` collects the live frame heaps. `takeHeapSnapshot` writes objects and the properties between them, without closures' variables, strings or retained sizes. Any unknown method answers `-32601`, as in Chrome.
@@ -283,6 +292,11 @@ node axtree.mjs ../../out/blood-browser              # accessibility trees recor
 node run.mjs --browser ../../out/blood-browser       # then ours; --how launch lets the library start it
 node record.mjs --target http://127.0.0.1:9222 --out trace.jsonl   # see what a library sends
 ```
+
+`node tests/smoke/downloads.mjs PATH [MB]` saves generated files that are larger than a page may hold in memory: by
+navigation, over HTTP/2, from a link, for a frame, with gzip and without a length. It compares their hashes, prints
+the time and memory the first one took, and checks that canceled, broken and denied ones leave nothing. It needs no
+packages, runs on Chrome too, and is part of `tests/smoke/smoke.mjs`.
 
 ## Observe an action and explore a branch
 

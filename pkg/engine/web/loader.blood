@@ -145,6 +145,8 @@ pub fn Host.request(mut h: Host, move req: net.Request, move what: Load, frame_b
         req.top = request_client(h, frame_top(h, h.at))
         req.above = frames_between(h, h.at)
     }
+    // Only a client writes to disk.
+    if what is .Document && !(h.io.tap.mode is .Off) { req.saves = may_save(h) }
     if req.csp_redirect.is_none() {
         if what is .Document {
             if req.dest == .Frame && h.view.parent != NO_SLOT && object_owner(h).is_none() {
