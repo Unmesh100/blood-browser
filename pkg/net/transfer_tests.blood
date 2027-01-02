@@ -102,4 +102,9 @@ test "which answers are files to save" {
         assert saved_answer(.Frame, status, headers) == frame
         assert saved_answer(.Other, status, headers) == link
     }
+    // A redirect goes on elsewhere, whatever it calls its body. One that doesn't say where is an answer like any other.
+    for (status, place, file) in [(302u16, "/next", false), (302u16, "", true), (200u16, "/next", true)] {
+        let headers: Vec<Header> = [Header { name: "content-disposition", value: "attachment" }, Header { name: "location", value: own(place) }]
+        for dest in [Dest.Document, Dest.Frame, Dest.Other] { assert saved_answer(dest, status, headers) == file }
+    }
 }

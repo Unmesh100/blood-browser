@@ -14,6 +14,8 @@ priv linear struct Desk {
     asked: u64 = 0
     // What the page has: the status of the last head, the bytes, those it hasn't said are on disk, and how it ended.
     status: u16 = 0
+    /// That head was only for a client that watches: the body is too long.
+    refused: bool = false
     body: Vec<u8> = []
     owed: u64 = 0
     end: str = ""
@@ -57,7 +59,7 @@ priv fn Desk.run(mut d: Desk) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std
         if d.io.now >= d.io.next { d.io.tick() }
         while move d.events.try_recv().ok() is .Some(e) {
             match e {
-                .Head { head, .. } => d.status = head.status
+                .Head { head, .. } => { d.status = head.status; d.refused = head.body_rejected }
                 .Data { bytes, .. } => { d.body.push_bytes(bytes); d.owed += bytes.len() }
                 .Done { bytes, .. } => { d.body.push_bytes(bytes); d.end = "done" }
                 .Failed { kind, .. } => d.end = std.text.show(kind)
@@ -73,16 +75,19 @@ priv fn Desk.run(mut d: Desk) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std
 
 /// Ask for a file (or whatever comes) that will be saved. What isn't saved isn't a stream either, like a picture,
 /// so it has a time for all of it.
-priv fn Desk.ask(mut d: Desk, dest: net.Dest, saves: bool, limit_ms: u64 = 0, blocking: bool = false, probed: bool = false) -> net.ReqId needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
+priv fn Desk.ask(mut d: Desk, dest: net.Dest, saves: bool, limit_ms: u64 = 0, blocking: bool = false, probed: bool = false, watched: bool = false) -> net.ReqId needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
     d.asked += 1
     d.status = 0
+    d.refused = false
     d.body = []
     d.owed = 0
     d.end = ""
     let id = net.ReqId { raw: d.asked }
     d.io.command(.Start { id, req: net.Request {
         url: "http://127.0.0.1:8000/${id.raw}.zip", dest, stream: saves, saves, timeout_ms: limit_ms, blocking
-        mode: if probed { .Cors } else { .NoCors }, referrer: if probed { "http://other.test/" } else { "" }, force_preflight: probed, inspect: probed
+        mode: if probed { .Cors } else { .NoCors }, referrer: if probed { "http://other.test/" } else { "" }, force_preflight: probed, inspect: probed || watched
+        // A client's navigation follows redirects itself.
+        redirect: if watched { .Manual } else { .Follow }
     } })
     d.run()
     id
@@ -168,16 +173,28 @@ test "only a file that is saved may be larger than the limit" {
             (net.Dest.Document, true, "application/zip", "content-encoding: zstd\r\ncontent-length: 100001\r\n", "ErrorKind.TooLarge")
             (net.Dest.Document, true, "application/zip", "content-encoding: zstd\r\n", "ErrorKind.TooLarge")
         ] {
-            let _ = d.ask(dest, saves)
+            for watched in [false, true] {
+                let _ = d.ask(dest, saves, 0, false, false, watched)
+                let peer = std.sys.Net.accept_nonblocking(d.listener)?
+                defer std.sys.Net.close_quiet(move peer)
+                std.sys.Net.send(peer, head(kind, "connection: close\r\n$more"))?
+                std.sys.Net.send(peer, body)?
+                d.run()
+                assert d.end == end
+                let told = end == "done" || saves && kind == "application/zip" || !more.contains("content-length")
+                // A client that watches sees the headers of a page that is refused for its length.
+                assert d.refused == (watched && !told) && (d.status == 200) == (watched || told)
+                if end == "done" { assert d.body == body }
+            }
+        }
+        // It sees those of a redirect as well, even if its body is called a file: nobody saves that.
+        for more in ["", "content-encoding: br\r\n"] {
+            let _ = d.ask(.Document, true, 0, false, false, true)
             let peer = std.sys.Net.accept_nonblocking(d.listener)?
             defer std.sys.Net.close_quiet(move peer)
-            std.sys.Net.send(peer, head(kind, "connection: close\r\n$more"))?
-            std.sys.Net.send(peer, body)?
+            std.sys.Net.send(peer, "HTTP/1.1 302 Found\r\nlocation: /next\r\ncontent-disposition: attachment\r\n${more}content-length: 100001\r\n\r\n")?
             d.run()
-            assert d.end == end
-            let told = d.status == 200
-            assert told == (end == "done" || saves && kind == "application/zip" || !more.contains("content-length"))
-            if end == "done" { assert d.body == body }
+            assert d.status == 302 && d.refused && d.end == "ErrorKind.TooLarge"
         }
     }
 }

@@ -207,8 +207,8 @@ priv fn replace_document(mut c: Cdp, mut p: web.Page, url: str, loader: str, hea
 priv fn nav_head(mut c: Cdp, mut p: web.Page, head: net.Head) needs { jsjit.RunGenerated } {
     let .Some(nav) = c.nav.clone() else { return }
     let fid = c.frames[0].id.clone()
-    let place = web.header(head, "location")
-    if redirect_status(head.status) && place != "" {
+    let place = head.redirect_location()
+    if place != "" {
         let next = (try std.url.resolve(nav.url, place)).ok()
         if nav.hops < 20 && next is .Some(u) {
             let to = u.text.clone()
@@ -231,6 +231,9 @@ priv fn nav_head(mut c: Cdp, mut p: web.Page, head: net.Head) needs { jsjit.RunG
         nav_failed(mut c, mut p, "net::ERR_TOO_MANY_REDIRECTS")
         return
     }
+    // Redirects can continue without the body. A rejected final response must
+    // wait for the transport failure before answering Page.navigate.
+    if head.body_rejected { return }
     if head.status == 204 || head.status == 205 || net.is_attachment(head.headers) || net.download_type(head.headers) {
         // Chrome shows its error page for a file that comes with an HTTP error, and downloads nothing.
         if head.status < 200 || head.status > 299 {
@@ -585,8 +588,6 @@ priv fn history_to(mut c: Cdp, mut p: web.Page, n: u64) needs { jsjit.RunGenerat
     p.make_journeys()
     if p.take_refresh(p.top) is .Some(r) { let _ = navigate(mut c, mut p, 0, r.1, r.2.url, 0, 0, false, r.2.policy)? }
 }
-
-priv fn redirect_status(code: u16) -> bool { code is 301 | 302 | 303 | 307 | 308 }
 
 priv fn take_submission_policy(mut to: net.Request, from: net.Request) {
     // A navigation controlled by DevTools rebuilds the request, including

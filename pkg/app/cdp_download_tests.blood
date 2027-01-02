@@ -353,10 +353,15 @@ test "what the front process says of a file, and a client that reads it itself, 
     let ended = match move commands.try_recv() { .Ok(.Cancel(id)) => id.raw == 5, _ => false }
     assert ended && c.downloads.is_empty()
     // `Fetch.getResponseBody` on a paused answer: nobody writes it anywhere, so it must come without that.
+    p.host.io.tap.mode = .Watch
+    let answers = p.host.io.rx.sink()
+    defer answers.release()
     for file in [false, true] {
         let raw: u64 = if file { 7 } else { 6 }
-        p.host.io.tap.gate.paused.insert(raw, net.Paused { head: file_head([]), stream: false })
         if file { p.host.io.tap.gate.files.insert(raw, .Other) }
+        p.host.io.tap.gate.armed.insert(raw, false)
+        let _ = answers.send(.Head { id: net.ReqId { raw }, head: file_head([]) })
+        assert p.host.io.next(0).is_none() && p.host.io.tap.gate.paused.contains(raw)
         let _ = read_paused(mut c, p, BodyRead { raw, session: 0, cmd: 1, stream: false, size: 0 })?
         let whole = match move commands.try_recv() { .Ok(.Whole(id)) => id.raw == raw, _ => false }
         assert whole == file
