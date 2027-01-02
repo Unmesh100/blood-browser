@@ -114,11 +114,12 @@ a fresh worker if needed. No new target state is sent to a retiring
 process. A private, generation-specific acknowledgement is valid only
 after the old page, input channels and network state are destroyed.
 A process that misses the 200 ms cleanup deadline, crashes, returns
-unexpected bytes, fails a command or request, hits a script limit or
-fails the clean-baseline checks is discarded. So are processes after
-64 pages, above 48 MiB idle RSS or above 96 MiB peak RSS. Unused workers
-expire after 10 s; a drained private service or driver uses a short grace.
-The OS may retain allocator pages; this is not a memory wipe. See the
+unexpected bytes, fails a command or request (a canceled download isn't
+one), hits a script limit or fails the clean-baseline checks is
+discarded. So are processes after 64 pages, above 48 MiB idle RSS or
+above 96 MiB peak RSS. Unused workers expire after 10 s; a drained
+private service or driver uses a short grace. The OS may retain
+allocator pages; this is not a memory wipe. See the
 [process decision](ARCHITECTURE.md#pages-popups-and-processes).
 
 To stress reuse on Linux: `timeout 300 node tests/cdp/reuse.mjs BIN 256 17`.

@@ -189,7 +189,8 @@ priv fn refuse_download(mut c: Cdp, mut io: net.Handle, guid: str, status: u16) 
 priv fn cancel_download(mut c: Cdp, mut io: net.Handle, guid: str) {
     let i = c.downloads.find_index({ d => d.guid == guid }) ?? return
     let d = c.downloads.remove(i) catch { NotFound {} => return }
-    stop_download(mut io, d)
+    let _ = c.net.unwanted.insert(d.req)
+    io.cancel(net.ReqId { raw: d.req })
 }
 
 priv fn stop_download(mut io: net.Handle, d: Download) { io.cancel(net.ReqId { raw: d.req }) }

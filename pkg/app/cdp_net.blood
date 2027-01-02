@@ -37,6 +37,9 @@ priv struct NetLog {
     /// Longer bodies of requests aren't part of the event that tells of the request.
     post_limit: u64 = std.u64.MAX
     sockets: Map<u64, str> = Map.new()
+    /// Files that were canceled here, or that the page won't show. That such a request fails is no reason to give up the
+    /// process (`Cdp.damaged`).
+    unwanted: Set<u64> = Set.new()
     /// Bytes of bodies kept for `Network.getResponseBody`, oldest dropped first.
     kept: u64 = 0
     reads: Vec<BodyRead> = []
@@ -252,7 +255,10 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } {
                     } else { finish_frame_request(mut c, mut p, id, .Some(head.clone())) }
                 }
                 // A file that nobody saves: nobody would say how much of it is on disk, so it would keep its connection.
-                if p.host.io.tap.waits_for_disk(id, head) && !c.downloads.any({ d => d.req == id.raw }) { p.host.io.cancel(id) }
+                if p.host.io.tap.waits_for_disk(id, head) && !c.downloads.any({ d => d.req == id.raw }) {
+                    let _ = c.net.unwanted.insert(id.raw)
+                    p.host.io.cancel(id)
+                }
             }
             // A download can have ended while more of it was under way. Nobody asks for that unless bodies are kept.
             .Data { id, bytes, .. } => if download_data(mut c, id.raw, bytes, false, false) {} else { body_came(mut c, id.raw, if p.host.io.tap.bodies { move bytes } else { [] }) }
@@ -593,7 +599,7 @@ priv fn request_done(mut c: Cdp, raw: u64) {
 
 /// `detail` is ours alone: what really went wrong, where Chrome's names are few and coarse.
 priv fn request_failed(mut c: Cdp, raw: u64, error: str, canceled: bool, detail: str = "") {
-    c.damaged = true
+    if !c.net.unwanted.remove(raw) { c.damaged = true }
     let .Some(r) = c.net.reqs.get_view(raw) else { return }
     if r.done || r.failed { return }
     let name = r.id.clone()

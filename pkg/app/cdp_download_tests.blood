@@ -73,6 +73,11 @@ test "a navigation to an attachment with an HTTP error is no download" {
     assert c.nav.is_none() && c.downloads.is_empty()
     assert c.unreached == "https://example.test/report.pdf"
     assert c.frames[0].url == web.REFUSED_URL && p.title() == "example.test"
+    // Without the error it is one. That its document never comes is no reason to give up the process.
+    c.damaged = false
+    c.nav = .Some(Nav { req: 6, url: "https://example.test/report.pdf", frame: 0, referrer: "", loader: "third", session: 0, cmd: 0, start_ns: 0 })
+    nav_head(mut c, mut p, file_answer(200, ""))
+    assert c.nav.is_none() && c.downloads.len() == 1 && !c.damaged
     }
 }
 
@@ -294,6 +299,20 @@ test "the network hears how much of a file is on disk, and when nobody wants the
     assert refused && c.downloads.is_empty() && page_words(mut c) == "download:0 failed"
 }
 
+test "a process is used again after a download that was canceled, but not after one that broke off" {
+    let io = net.Handle.offline()?
+    defer io.close()
+    let c = download_target()
+    for (id, broke) in [(5u64, false), (6u64, true)] {
+        nav_download(mut c, mut io, id, file_head([]), "https://example.test/a.bin")
+        if !broke { let guid = c.downloads[0].guid.clone(); cancel_download(mut c, mut io, guid) }
+        // What the network says of its end, in both cases.
+        assert download_data(mut c, id, [], true, true) == broke
+        request_failed(mut c, id, if broke { "net::ERR_EMPTY_RESPONSE" } else { "net::ERR_ABORTED" }, !broke)
+        assert c.damaged == broke
+    }
+}
+
 test "a link's bytes are asked for as a file, and those of a blob go out at once" {
     provide { jsjit.RunGenerated.Off } {
     let commands = std.sync.Channel.unbounded<net.Cmd>()
@@ -460,6 +479,10 @@ test "a file that nobody saves is canceled, and none of it is kept" {
         p.host.io.tap.notes.push(.Head { id, head: head.clone(), at: 0.0 })
         net_notes(mut c, mut p)
         assert canceled(commands) == ended
+        if ended == "" { continue }
+        p.host.io.tap.notes.push(.Failed { id, kind: .Aborted, message: "cancelled", at: 0.0 })
+        net_notes(mut c, mut p)
+        assert !c.damaged
     }
     c.net.reqs.insert(id.raw, ReqRec { id: "file", frame: 0, loader: "first", url: "https://example.test/a.bin", kind: "Document"
         req: net.Request { url: "https://example.test/a.bin", dest: .Document }, body: std.bytes.Bytes.new() })

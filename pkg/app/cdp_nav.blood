@@ -242,8 +242,10 @@ priv fn nav_head(mut c: Cdp, mut p: web.Page, head: net.Head) needs { jsjit.RunG
         // The document loader stops even when a download keeps using
         // the connection. A renderer-requested navigation needs exactly
         // one terminal event or automation waits forever for its commit.
+        let file = head.status != 204 && head.status != 205
+        if file { let _ = c.net.unwanted.insert(nav.req) }
         request_failed(mut c, nav.req, "net::ERR_ABORTED", true)
-        if head.status == 204 || head.status == 205 {
+        if !file {
             p.host.io.send(.Cancel(net.ReqId { raw: nav.req }))
             if c.driver.session != 0 { c.driver.failed = "net::ERR_ABORTED" }
         } else {
