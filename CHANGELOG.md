@@ -12,6 +12,8 @@ All notable changes to Blood Browser are documented in this file.
 - A popup keeps its `Window` for its first same-origin page, so properties, listeners and timers the opener set right after `window.open` are no longer lost.
 - Requests no longer hang, with a CPU core busy, when a new connection to a host fails at once, as offline,
   while another one to the same host is in use.
+- A synchronous request no longer waits until one of six long ones ends that hold every connection to its
+  HTTP/1.1 host. As in Chrome it gets one more. A worker's script still waits, but no longer fails after 5 s.
 
 ### Changed
 

@@ -35,6 +35,8 @@ priv struct Job {
     stream: u32 = 0
     hops: u32 = 0
     retries: u32 = 0
+    /// A connection over the limit was opened for it. A server that takes no more isn't asked twice.
+    over: bool = false
     uploaded: u64 = 0
     upload_open: bool = false
     rel: SiteRel = .Same

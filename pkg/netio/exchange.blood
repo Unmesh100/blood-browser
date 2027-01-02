@@ -152,7 +152,7 @@ pub fn Io.job_send(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.
             probe: .Some(io.jobs[ji].id), probe_dest: .Some(rule_dest)
             method: "OPTIONS", headers: move headers
             url: io.jobs[ji].url.text.clone(), credentials: .Omit, cache: .NoStore, redirect: .Error
-            referrer: io.jobs[ji].req.referrer.clone(), top: io.jobs[ji].req.top.clone()
+            referrer: io.jobs[ji].req.referrer.clone(), top: io.jobs[ji].req.top.clone(), blocking: io.jobs[ji].req.blocking
         }))
         return
     }
@@ -167,6 +167,7 @@ pub fn Io.job_queue(mut io: Io, j: u32) {
     io.soon(io.jobs[j.to_u64()].idle_ns)
     io.jobs[j.to_u64()].phase = .Waiting
     io.jobs[j.to_u64()].conn = NONE
+    io.jobs[j.to_u64()].over = false
     io.groups[g.to_u64()].waiting.push(j)
     io.touch(g)
 }

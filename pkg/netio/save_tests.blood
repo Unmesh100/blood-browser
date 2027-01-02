@@ -61,6 +61,8 @@ priv fn Desk.run(mut d: Desk) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std
                 .Data { bytes, .. } => { d.body.push_bytes(bytes); d.owed += bytes.len() }
                 .Done { bytes, .. } => { d.body.push_bytes(bytes); d.end = "done" }
                 .Failed { kind, .. } => d.end = std.text.show(kind)
+                // A page that is watched sends it itself.
+                .Preflight(req) => { d.asked += 1; d.io.command(.Start { id: net.ReqId { raw: d.asked }, req }) }
                 _ => {}
             }
         }
@@ -71,14 +73,17 @@ priv fn Desk.run(mut d: Desk) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std
 
 /// Ask for a file (or whatever comes) that will be saved. What isn't saved isn't a stream either, like a picture,
 /// so it has a time for all of it.
-priv fn Desk.ask(mut d: Desk, dest: net.Dest, saves: bool, limit_ms: u64 = 0) -> net.ReqId needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
+priv fn Desk.ask(mut d: Desk, dest: net.Dest, saves: bool, limit_ms: u64 = 0, blocking: bool = false, probed: bool = false) -> net.ReqId needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
     d.asked += 1
     d.status = 0
     d.body = []
     d.owed = 0
     d.end = ""
     let id = net.ReqId { raw: d.asked }
-    d.io.command(.Start { id, req: net.Request { url: "http://127.0.0.1:8000/$id.zip", dest, stream: saves, saves, timeout_ms: limit_ms } })
+    d.io.command(.Start { id, req: net.Request {
+        url: "http://127.0.0.1:8000/${id.raw}.zip", dest, stream: saves, saves, timeout_ms: limit_ms, blocking
+        mode: if probed { .Cors } else { .NoCors }, referrer: if probed { "http://other.test/" } else { "" }, force_preflight: probed, inspect: probed
+    } })
     d.run()
     id
 }
@@ -461,6 +466,92 @@ test "a request waits for its turn as long as files take, and for nothing else" 
             std.sim.Env.advance_ns(31_000_000_000)
             d.run()
             assert d.end == "ErrorKind.Timeout"
+        }
+    }
+}
+
+test "a request that a script waits for has a connection, though files hold as many as there may be" {
+    if std.os.target() is .Windows { return }
+    provide { SaveHost } {
+        for way in ["answered", "asks for permission", "refused", "unanswered", "given up", "hung up on"] {
+            std.sim.Env.seed(1)
+            std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+            let d = desk(net.Config { allow_private: true, timeout_ms: 30_000, max_time_ms: 300_000, max_per_host: 2 })?
+            defer d.leave()
+            // The page writes none of it while its script waits.
+            let start = head("application/zip", "content-length: 99999999\r\n")
+            let file = d.ask(.Document, true)
+            let one = std.sys.Net.accept_nonblocking(d.listener)?
+            defer std.sys.Net.close_quiet(move one)
+            std.sys.Net.send(one, start)?
+            std.sys.Net.send(one, sample(SAVE_WINDOW))?
+            let _ = d.ask(.Document, true)
+            let two = std.sys.Net.accept_nonblocking(d.listener)?
+            defer std.sys.Net.close_quiet(move two)
+            std.sys.Net.send(two, start)?
+            std.sys.Net.send(two, sample(SAVE_WINDOW))?
+            d.run()
+            assert d.io.conns[0].resting && d.io.conns[1].resting
+            // Usually it goes before what a script asks for.
+            let sheet = d.ask(.Style, false)
+            std.sim.Env.set_net_faults(match way {
+                "refused" => std.sim.NetFaults { connect_timeout_one_in: 1 }
+                "unanswered" | "given up" => std.sim.NetFaults { base_delay_ns: 1u64 << 50 }
+                _ => std.sim.NetFaults.none()
+            })
+            let script = d.ask(.Xhr, false, 0, true, way == "asks for permission")
+            let .Some(other) = d.io.ids.get_cloned(sheet.raw) else { assert false; return }
+            let .Some(mine) = d.io.ids.get_cloned(script.raw) else { assert false; return }
+            assert d.io.jobs[other].phase == .Waiting && d.io.conns.len_linear() == 3
+            if way is "refused" | "unanswered" | "given up" {
+                if way == "given up" { d.io.command(.Cancel(script)) }
+                // The server isn't asked for one again and again, and the sheet waits for the files as before.
+                for _ in 0..4 { std.sim.Env.advance_ns(20_000_000_000); d.run() }
+                assert !d.io.conns[2].live && d.io.jobs[other].phase == .Waiting
+                assert if way == "given up" { d.end == "ErrorKind.Aborted" } else { d.end == "" && d.io.jobs[mine].phase == .Waiting }
+                continue
+            }
+            if way == "hung up on" {
+                std.sys.Net.close_quiet(std.sys.Net.accept_nonblocking(d.listener)?)
+                d.run()
+                assert !d.io.conns[2].live && d.end == "" && d.io.jobs[mine].phase == .Waiting
+                // It has the first one that is free, and asks for no other.
+                d.io.command(.Cancel(file))
+                d.run()
+                assert d.io.jobs[mine].phase == .Sent && d.io.jobs[other].phase == .Waiting
+                continue
+            }
+            let three = std.sys.Net.accept_nonblocking(d.listener)?
+            defer std.sys.Net.close_quiet(move three)
+            let asked = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv(three, mut asked)?
+            if way == "asks for permission" { assert std.bytes.starts_with(asked, "OPTIONS /4.zip "); continue }
+            assert std.bytes.starts_with(asked, "GET /4.zip ")
+            std.sys.Net.send(three, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")?
+            d.run()
+            assert d.end == "done" && d.body == std.bytes.of_str("ok")
+            // The next script that waits gets the same one. The sheet doesn't, or there would be one more with each.
+            let _ = d.ask(.Xhr, false, 0, true)
+            asked.clear()
+            let _ = std.sys.Net.recv(three, mut asked)?
+            assert std.bytes.starts_with(asked, "GET /5.zip ") && d.io.jobs[other].phase == .Waiting
+            std.sys.Net.send(three, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")?
+            d.run()
+            assert d.end == "done" && d.io.jobs[other].phase == .Waiting
+            // It has worked, so when the server closes it as we send, the next one gets another.
+            let _ = d.ask(.Xhr, false, 0, true)
+            std.sys.Net.shutdown_write(three)?
+            d.run()
+            let four = std.sys.Net.accept_nonblocking(d.listener)?
+            defer std.sys.Net.close_quiet(move four)
+            asked.clear()
+            let _ = std.sys.Net.recv(four, mut asked)?
+            assert std.bytes.starts_with(asked, "GET /6.zip ") && d.io.jobs[other].phase == .Waiting
+            std.sys.Net.send(four, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")?
+            // It has its turn when a file is out of the way.
+            d.io.command(.Cancel(file))
+            d.run()
+            assert d.io.jobs[other].phase == .Sent && d.io.conns.len_linear() == 3
         }
     }
 }

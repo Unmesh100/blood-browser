@@ -128,6 +128,9 @@ pub struct Request {
     /// Whoever asks writes an answer that is a file (`saved_answer`) to disk as it comes, and says with `Cmd.Took`
     /// how much of it is there. It may be larger than `Config.max_body`: no more of it comes than they keep up with.
     pub saves: bool = false
+    /// A script waits for the answer, and its page does nothing else meanwhile: it doesn't write down the files that hold
+    /// other connections either. So this goes before all others and isn't held to `Config.max_per_host`, as in Chrome.
+    pub blocking: bool = false
     /// Form submissions carry the document's `form-action` policies so redirects enforce them too.
     pub form_action: str = ""
     pub form_origin: str = ""
